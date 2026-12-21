@@ -32,7 +32,6 @@ local.properties
 *.hprof
 
 # Local signing keys and credentials
-*.jks
 *.jks.*
 *.keystore
 *.keystore.*
