@@ -21,6 +21,7 @@ fun SearchScreen(vm: SpendyViewModel, s: LedgerState, onBack: () -> Unit, onEntr
     var minimum by remember { mutableStateOf("") }; var maximum by remember { mutableStateOf("") }
     val entries = remember(s, f, query) { Ledger.filter(s, f.copy(query = query)) }
     var shown by remember(s, f, query) { mutableIntStateOf(100) }
+    val recoveries = remember(s) { Ledger.recoveries(s) }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item { PageHeader("搜索账单", onBack, action = { TextButton(onClick = { batch = !batch; selected = emptySet() }) { Text(if (batch) "取消" else "批量") } }) }
         item { OutlinedTextField(query, { query = it }, placeholder = { Text("备注、分类、账户或标签") }, leadingIcon = { SIcon("search") }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = CardShape) }
@@ -48,7 +49,7 @@ fun SearchScreen(vm: SpendyViewModel, s: LedgerState, onBack: () -> Unit, onEntr
             Button(enabled = selected.isNotEmpty(), onClick = { batchSheet = true }) { Text("批量修改 ${selected.size} 笔") }
         } }
         if (entries.isEmpty()) item { EmptyState("没有找到匹配的账单", "调整关键字或筛选条件再试试", "search") }
-        entryGroups(s, entries.take(shown), { e -> if (batch) { if (e.kind == "normal" && e.type in listOf("income", "expense")) selected = if (e.id in selected) selected - e.id else selected + e.id } else onEntry(e) }, selected, batch)
+        entryGroups(s, entries.take(shown), { e -> if (batch) { if (e.kind == "normal" && e.type in listOf("income", "expense")) selected = if (e.id in selected) selected - e.id else selected + e.id } else onEntry(e) }, recoveries, selected, batch)
         if (entries.size > shown) item { TextButton(onClick = { shown += 100 }) { Text("加载更多") } }
     }
     if (rangeSheet) RangeSheet(f.start, f.end, { rangeSheet = false }) { a, b -> f = f.copy(start = a, end = b); rangeSheet = false }

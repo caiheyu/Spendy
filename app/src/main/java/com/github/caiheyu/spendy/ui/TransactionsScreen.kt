@@ -16,6 +16,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.*
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.github.caiheyu.spendy.domain.*
@@ -38,6 +39,7 @@ fun TransactionsScreen(vm: SpendyViewModel, s: LedgerState, onEntry: (Entry) -> 
     val entries = remember(s, start, end, type) { Ledger.filter(s, EntryFilter(start = start, end = end, type = type.takeIf { it != "all" })) }
     val totals by produceState(Ledger.totals(s, start, end), s.meta.revision, start, end) { value = vm.repository.totals(start, end) }
     val canUndo by vm.canUndo.collectAsStateWithLifecycle()
+    val recoveries = remember(s) { Ledger.recoveries(s) }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 18.dp, end = 18.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item { PageHeader("明细", action = { FilledTonalIconButton(onClick = onSearch, colors = IconButtonDefaults.filledTonalIconButtonColors(containerColor = MaterialTheme.colorScheme.surface)) { SIcon("search", "搜索与批量修改") } }) }
         item {
@@ -62,7 +64,7 @@ fun TransactionsScreen(vm: SpendyViewModel, s: LedgerState, onEntry: (Entry) -> 
         }
         if (canUndo) item { TextButton(onClick = { vm.action("已撤销") { vm.repository.undo() } }) { SIcon("refresh", modifier = Modifier.size(16.dp)); Text("  撤销最近一次删除 / 批量操作") } }
         if (entries.isEmpty()) item { EmptyState("还没有记账记录", "从一杯咖啡开始，记录认真生活的每一天", action = "记下第一笔", onAction = onAdd) }
-        entryGroups(s, entries.take(shown), onEntry, onDelete = { deleting = it })
+        entryGroups(s, entries.take(shown), onEntry, recoveries, onDelete = { deleting = it })
         if (entries.size > shown) item {
             TextButton(onClick = { shown += 100 }, modifier = Modifier.fillMaxWidth()) { Text("加载更多 · 已显示 $shown / ${entries.size} 条") }
         }
@@ -89,12 +91,14 @@ fun OverviewCard(totals: Totals, income: Boolean = false, period: String = "本�
     }
 }
 
-fun LazyListScope.entryGroups(s: LedgerState, entries: List<Entry>, onEntry: (Entry) -> Unit, selected: Set<String> = emptySet(), selectable: Boolean = false, onDelete: ((Entry) -> Unit)? = null) {
+fun LazyListScope.entryGroups(s: LedgerState, entries: List<Entry>, onEntry: (Entry) -> Unit, recoveries: Map<String, List<Entry>>,
+    selected: Set<String> = emptySet(), selectable: Boolean = false, onDelete: ((Entry) -> Unit)? = null) {
     entries.groupBy { it.date }.forEach { (date, rows) ->
         item(key = "day-$date") {
             val day = LocalDate.parse(date)
             val label = when (day) { LocalDate.now() -> "今天"; LocalDate.now().minusDays(1) -> "昨天"; else -> "${day.monthValue}月${day.dayOfMonth}日" }
-            val totals = Ledger.totals(s.copy(transactions = rows), date, date)
+            // Recoveries are listed with their bill, so a day's totals must include those attached to that day's bills.
+            val totals = Ledger.totals(s.copy(transactions = rows + rows.flatMap { recoveries[it.id].orEmpty() }), date, date)
             Row(Modifier.fillMaxWidth().padding(top = 13.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 Text("  ${day.format(DateTimeFormatter.ofPattern("EE", Locale.CHINA))}", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 10.sp)
@@ -105,15 +109,15 @@ fun LazyListScope.entryGroups(s: LedgerState, entries: List<Entry>, onEntry: (En
         items(rows, key = { it.id }) { e ->
             Surface(shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.surface) {
                 if (onDelete != null && !selectable) {
-                    SwipeableEntryRow(s, e, { onEntry(e) }, { onDelete(e) })
-                } else EntryRow(s, e, { onEntry(e) }, e.id in selected, selectable && e.kind == "normal" && e.type in listOf("expense", "income"))
+                    SwipeableEntryRow(s, e, recoveries[e.id].orEmpty(), { onEntry(e) }, { onDelete(e) })
+                } else EntryRow(s, e, { onEntry(e) }, e.id in selected, selectable && e.kind == "normal" && e.type in listOf("expense", "income"), recoveries[e.id].orEmpty())
             }
         }
     }
 }
 
 @Composable
-private fun SwipeableEntryRow(s: LedgerState, entry: Entry, onEntry: () -> Unit, onDelete: () -> Unit) {
+private fun SwipeableEntryRow(s: LedgerState, entry: Entry, recoveries: List<Entry>, onEntry: () -> Unit, onDelete: () -> Unit) {
     val actionWidth = 80.dp
     val actionWidthPx = with(LocalDensity.current) { actionWidth.toPx() }
     val swipe = remember(entry.id) { AnchoredDraggableState(false) }
@@ -138,7 +142,7 @@ private fun SwipeableEntryRow(s: LedgerState, entry: Entry, onEntry: () -> Unit,
             shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.surface) {
             EntryRow(s, entry, {
                 if (swipe.requireOffset() != 0f) scope.launch { swipe.animateTo(false) } else onEntry()
-            })
+            }, recoveries = recoveries)
         }
     }
 }
@@ -185,12 +189,13 @@ fun RangeSheet(start: String, end: String, onDismiss: () -> Unit, onApply: (Stri
 fun FilteredScreen(s: LedgerState, f: EntryFilter, onBack: () -> Unit, onEntry: (Entry) -> Unit) {
     val entries = remember(s, f) { Ledger.filter(s, f) }
     var shown by remember(s, f) { mutableIntStateOf(100) }
-    val totals = Ledger.totals(s.copy(transactions = entries), f.start, f.end)
+    val recoveries = remember(s) { Ledger.recoveries(s) }
+    val totals = Ledger.totals(s.copy(transactions = entries + entries.flatMap { recoveries[it.id].orEmpty() }), f.start, f.end)
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        item { PageHeader(if (f.pendingOnly) "待报销" else s.account(f.accountId)?.name ?: s.category(f.categoryId)?.name ?: "账单明细", onBack) }
+        item { PageHeader(when { f.pendingOnly -> "待报销"; f.withoutTags -> "未设置标签"; else -> s.account(f.accountId)?.name ?: s.category(f.categoryId)?.name ?: "账单明细" }, onBack) }
         item { SpendCard { SectionTitle("共 ${entries.size} 笔", if (f.pendingOnly) "可报 ¥${Money.format(entries.sumOf { Ledger.pending(s, it) })}" else "收 ¥${Money.format(totals.income)} · 支 ¥${Money.format(totals.expense)}"); Hint("${f.start} — ${f.end}") } }
         if (entries.isEmpty()) item { EmptyState("暂无匹配账单", "试试其他时间或筛选条件") }
-        entryGroups(s, entries.take(shown), onEntry)
+        entryGroups(s, entries.take(shown), onEntry, recoveries)
         if (entries.size > shown) item { TextButton(onClick = { shown += 100 }) { Text("加载更多") } }
     }
 }
@@ -202,16 +207,22 @@ fun DeleteEntryDialog(s: LedgerState, e: Entry, onDismiss: () -> Unit, onConfirm
 }
 
 @Composable
-fun EntryDetails(vm: SpendyViewModel, s: LedgerState, e: Entry, onBack: () -> Unit, onEdit: () -> Unit, onCopy: () -> Unit, onRecover: (String) -> Unit) {
+fun EntryDetails(vm: SpendyViewModel, s: LedgerState, e: Entry, onBack: () -> Unit, onEdit: () -> Unit, onCopy: () -> Unit, onRecover: (String) -> Unit,
+    onEditRecovery: (Entry) -> Unit) {
     var deleting by remember { mutableStateOf(false) }
+    var removing by remember { mutableStateOf<Entry?>(null) }
     val c = s.category(e.categoryId)
-    val linked = s.transactions.filter { it.originalId == e.id }
+    val linked = s.transactions.filter { it.originalId == e.id }.sortedWith(compareBy<Entry>({ it.date }, { it.createdAt }))
+    // The net is what the bill cost after every refund and reimbursement.
+    val net = e.amountMinor + linked.sumOf { it.amountMinor }
     val canRecover = e.kind == "normal" && e.type == "expense" && Ledger.recovered(s, e.id) < e.amountMinor
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         item { PageHeader("账单详情", onBack, action = { IconButton(onClick = onEdit) { SIcon("pencil", "编辑") } }) }
         item { SpendCard(Modifier.fillMaxWidth()) {
             Row(verticalAlignment = Alignment.CenterVertically) { IconCircle(c?.icon ?: if (e.type == "transfer") "refresh" else "wallet", c?.color?.let(::colorOf) ?: MaterialTheme.colorScheme.primary, libraryIcon = c != null); Spacer(Modifier.width(12.dp)); Text(c?.name ?: if (e.type == "transfer") "账户转账" else "余额调整", fontWeight = FontWeight.Bold) }
-            Text("¥ ${Money.format(e.amountMinor)}", fontSize = 34.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(vertical = 24.dp))
+            if (linked.isNotEmpty()) Text("原价 ¥ ${Money.format(e.amountMinor)}", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textDecoration = TextDecoration.LineThrough, modifier = Modifier.padding(top = 20.dp))
+            Text("¥ ${Money.format(net)}", fontSize = 34.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = if (linked.isEmpty()) 20.dp else 4.dp, bottom = 24.dp))
             listOf("类型" to when { e.kind == "refund" -> "关联退款"; e.kind == "reimbursement" -> "报销回收"; e.type == "expense" -> "支出"; e.type == "income" -> "收入"; e.type == "transfer" -> "转账"; else -> "调整" },
                 "账户" to (s.account(e.accountId)?.name ?: ""), "日期" to e.date,
                 "细分" to (s.subcategory(e.subcategoryId)?.name ?: "不细分"), "标签" to s.tags.filter { it.id in e.tagIds }.joinToString { it.name }.ifBlank { "无" },
@@ -220,7 +231,16 @@ fun EntryDetails(vm: SpendyViewModel, s: LedgerState, e: Entry, onBack: () -> Un
             if (e.type == "transfer") { Hint("转入 ${s.account(e.toAccountId)?.name} · 手续费 ¥${Money.format(e.feeMinor)}") }
             if (e.originalId != null) Hint("原消费：${s.entry(e.originalId)?.date} · ¥${s.entry(e.originalId)?.amountMinor?.let(Money::format)}")
         } }
-        if (e.reimbursable || linked.isNotEmpty()) item { SpendCard { SectionTitle("回收进度"); Text("已回收 ¥${Money.format(Ledger.recovered(s, e.id))}", fontWeight = FontWeight.Bold); Hint("${if (e.reimbursable) "待报销" else "可退"} ¥${Money.format(e.amountMinor - Ledger.recovered(s, e.id))}"); linked.forEach { Hint("${it.date}  ${if (it.kind == "refund") "退款" else "报销"}  ¥${Money.format(-it.amountMinor)}") } } }
+        if (e.reimbursable || linked.isNotEmpty()) item { SpendCard {
+            SectionTitle("回收记录", if (linked.isEmpty()) null else "净支出 ¥${Money.format(net)}")
+            if (linked.isNotEmpty()) {
+                BillLine(e.date, if (e.type == "expense") "支出" else "收入", -e.amountMinor, s.account(e.accountId)?.name.orEmpty(), e.note, onEdit, null)
+                linked.forEach { r -> BillLine(r.date, if (r.kind == "refund") "退款" else "报销回收", -r.amountMinor,
+                    "到账 ${s.account(r.accountId)?.name.orEmpty()}", r.note, { onEditRecovery(r) }, { removing = r }) }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            }
+            if (e.reimbursable) Hint("已回收 ¥${Money.format(Ledger.recovered(s, e.id))} · 待报销 ¥${Money.format(e.amountMinor - Ledger.recovered(s, e.id))}")
+        } }
         if (canRecover) item { Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             OutlinedButton(onClick = { onRecover("refund") }, modifier = Modifier.weight(1f)) { Text("登记退款") }
             if (e.reimbursable) Button(onClick = { onRecover("reimbursement") }, modifier = Modifier.weight(1f)) { Text("报销回收") }
@@ -229,4 +249,21 @@ fun EntryDetails(vm: SpendyViewModel, s: LedgerState, e: Entry, onBack: () -> Un
         item { TextButton(onClick = { deleting = true }, modifier = Modifier.fillMaxWidth()) { Text("删除账单", color = Expense) } }
     }
     if (deleting) DeleteEntryDialog(s, e, { deleting = false }) { vm.action("账单已删除", done = onBack) { vm.repository.delete(setOf(e.id)) } }
+    removing?.let { r -> ConfirmDialog("删除这笔${if (r.kind == "refund") "退款" else "报销"}记录？", "账单净支出将恢复为 ¥${Money.format(net - r.amountMinor)}。", "删除", { removing = null }) {
+        vm.action("已删除", done = { removing = null }) { vm.repository.delete(setOf(r.id)) }
+    } }
+}
+
+/** One line of a bill's history: the spending itself or a recovery that offsets it. */
+@Composable
+private fun BillLine(date: String, kind: String, signed: Long, detail: String, note: String, onEdit: (() -> Unit)?, onRemove: (() -> Unit)?) {
+    Row(Modifier.fillMaxWidth().then(if (onEdit != null) Modifier.clickable(onClick = onEdit) else Modifier).padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("$date  $kind", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Hint(listOfNotNull(detail.takeIf { it.isNotBlank() }, note.takeIf { it.isNotBlank() }).joinToString(" · "))
+        }
+        Text((if (signed < 0) "−" else "+") + Money.format(kotlin.math.abs(signed)), fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+            color = if (signed < 0) Expense else Income)
+        if (onRemove != null) IconButton(onClick = onRemove) { SIcon("trash", "删除这笔${kind}记录", Modifier.size(18.dp), Expense) }
+    }
 }

@@ -13,7 +13,7 @@ data class EntryFilter(
     val min: Long? = null, val max: Long? = null,
     val start: String = "1900-01-01", val end: String = LocalDate.now().toString(),
     val excludedOnly: Boolean = false, val pendingOnly: Boolean = false,
-    val statType: String? = null, val withoutSubcategory: Boolean = false,
+    val statType: String? = null, val withoutSubcategory: Boolean = false, val withoutTags: Boolean = false,
 )
 
 object Ledger {
@@ -99,11 +99,16 @@ object Ledger {
         points.groupBy { it.type }.values.forEach { values -> values.fold(0L) { a, p -> Math.addExact(a, p.amount) } }
     }
 
-    fun project(s: LedgerState): List<StatPoint> = s.transactions.flatMap { e ->
-        when (e.type) {
-            "income", "expense" -> if (e.countInStats) listOf(StatPoint(e.id, e.date, e.type, e.amountMinor, e.categoryId, e.subcategoryId, e.accountId, e.tagIds)) else emptyList()
-            "transfer" -> if (e.feeMinor > 0) listOf(StatPoint(e.id, e.date, "expense", e.feeMinor, e.feeCategoryId, null, e.accountId, emptyList())) else emptyList()
-            else -> emptyList()
+    // A refund or reimbursement offsets its original bill, so statistics see it on that bill's date and account.
+    fun project(s: LedgerState): List<StatPoint> {
+        val originals = if (s.transactions.any { it.originalId != null }) s.transactions.associateBy { it.id } else null
+        return s.transactions.flatMap { e ->
+            val original = if (e.originalId == null) null else originals?.get(e.originalId)
+            when (e.type) {
+                "income", "expense" -> if (e.countInStats) listOf(StatPoint(e.id, original?.date ?: e.date, e.type, e.amountMinor, e.categoryId, e.subcategoryId, original?.accountId ?: e.accountId, e.tagIds)) else emptyList()
+                "transfer" -> if (e.feeMinor > 0) listOf(StatPoint(e.id, e.date, "expense", e.feeMinor, e.feeCategoryId, null, e.accountId, emptyList())) else emptyList()
+                else -> emptyList()
+            }
         }
     }
     fun totals(s: LedgerState, start: String, end: String): Totals {
@@ -121,29 +126,57 @@ object Ledger {
         return s.transactions.filter { it.date <= date }.fold(a.openingBalanceMinor) { sum, e -> Math.addExact(sum, movement(e, accountId)) }
     }
     fun net(s: LedgerState, date: String = LocalDate.now().toString()): Long = s.accounts.fold(0L) { sum, a -> Math.addExact(sum, balance(s, a.id, date)) }
+    /** Net worth at several dates in one pass; every value equals net(s, date). */
+    fun netSeries(s: LedgerState, dates: Collection<String>): Map<String, Long> {
+        val ordered = s.transactions.sortedBy { it.date }
+        val running = s.accounts.associate { it.id to it.openingBalanceMinor }.toMutableMap()
+        var index = 0
+        return dates.distinct().sorted().associateWith { date ->
+            while (index < ordered.size && ordered[index].date <= date) {
+                val e = ordered[index++]
+                for (a in s.accounts) running[a.id] = Math.addExact(running.getValue(a.id), movement(e, a.id))
+            }
+            s.accounts.fold(0L) { sum, a -> Math.addExact(sum, if (date < a.openedOn && a.openingBalanceMinor != 0L) 0L else running.getValue(a.id)) }
+        }
+    }
     fun recovered(s: LedgerState, id: String): Long = -s.transactions.filter { it.originalId == id }.sumOf { it.amountMinor }
     fun pending(s: LedgerState, e: Entry): Long = if (e.type == "expense" && e.kind == "normal" && e.reimbursable) e.amountMinor - recovered(s, e.id) else 0
 
+    /** Refunds and reimbursements grouped under the bill they offset, oldest first. */
+    fun recoveries(s: LedgerState): Map<String, List<Entry>> = s.transactions.filter { it.originalId != null }
+        .groupBy { it.originalId!! }.mapValues { (_, list) -> list.sortedWith(compareBy<Entry>({ it.date }, { it.createdAt })) }
+
+    /** Bills matching a filter. A refund or reimbursement is never listed on its own: it is shown with, and can surface, its original bill. */
     fun filter(s: LedgerState, f: EntryFilter): List<Entry> {
         val statisticalIds = f.statType?.let { type -> project(s).filter { it.type == type }.map { it.id }.toSet() }
-        return s.transactions.filter { e ->
-        val text = listOf(e.note, s.category(e.categoryId)?.name, s.subcategory(e.subcategoryId)?.name,
+        val query = f.query.trim()
+        val linked = recoveries(s)
+        // The date range applies to the bill itself; any other criterion may be met by one of its recoveries.
+        fun matches(e: Entry) = (query.isEmpty() || listOf(e.note, s.category(e.categoryId)?.name, s.subcategory(e.subcategoryId)?.name,
             s.account(e.accountId)?.name, s.account(e.toAccountId)?.name,
-            s.tags.filter { it.id in e.tagIds }.joinToString { it.name }).joinToString(" ")
-        e.date in f.start..f.end && (f.query.isBlank() || text.contains(f.query.trim(), true)) &&
+            s.tags.filter { it.id in e.tagIds }.joinToString { it.name }).joinToString(" ").contains(query, true)) &&
             (f.type == null || f.type == e.type || f.type == e.kind) &&
             (f.accountId == null || f.accountId == e.accountId || f.accountId == e.toAccountId) &&
             (f.categoryId == null || f.categoryId == e.categoryId || f.categoryId == e.feeCategoryId) &&
             (f.subcategoryId == null || f.subcategoryId == e.subcategoryId) &&
             (!f.withoutSubcategory || e.subcategoryId == null) &&
+            (!f.withoutTags || e.tagIds.isEmpty()) &&
             (statisticalIds == null || e.id in statisticalIds) &&
             (f.tagIds.isEmpty() || if (f.matchAllTags) e.tagIds.containsAll(f.tagIds) else e.tagIds.any { it in f.tagIds }) &&
             (f.min == null || kotlin.math.abs(e.amountMinor) >= f.min) &&
             (f.max == null || kotlin.math.abs(e.amountMinor) <= f.max) &&
-            (!f.excludedOnly || !e.countInStats && e.type in listOf("expense", "income")) && (!f.pendingOnly || pending(s, e) > 0)
-    }.sortedWith(compareByDescending<Entry> { it.date }.thenByDescending { it.createdAt }.thenBy { it.id })
+                (!f.excludedOnly || !e.countInStats && e.type in listOf("expense", "income")) && (!f.pendingOnly || pending(s, e) > 0)
+        return s.transactions.filter { e -> e.originalId == null && e.date in f.start..f.end && (matches(e) || linked[e.id].orEmpty().any { matches(it) }) }
+            .sortedWith(compareByDescending<Entry> { it.date }.thenByDescending { it.createdAt }.thenBy { it.id })
     }
 
+    // The editor cannot choose a fee category, so a removed「手续费」falls back to the remaining catch-alls.
+    private fun feeCategory(s: LedgerState, preferred: String?): String {
+        fun find(match: (Category) -> Boolean) = s.categories.firstOrNull { it.type == "expense" && match(it) }?.id
+        val fallback = find { it.id == preferred } ?: find { it.name == "手续费" } ?: find { it.id == "c-other-expense" } ?: find { it.name == "其他支出" }
+        require(fallback != null) { "手续费分类已被删除，请在分类管理中点「整理常用分类与标签」恢复" }
+        return fallback
+    }
     fun save(s: LedgerState, input: Entry): LedgerState {
         val old = s.entry(input.id)
         var e = input.copy(createdAt = old?.createdAt ?: input.createdAt, updatedAt = now(),
@@ -152,10 +185,12 @@ object Ledger {
             val original = s.entry(e.originalId) ?: error("原消费已不存在")
             e = e.copy(categoryId = original.categoryId, subcategoryId = original.subcategoryId, tagIds = original.tagIds, countInStats = original.countInStats)
         }
+        if (e.type == "transfer" && e.feeMinor > 0) e = e.copy(feeCategoryId = feeCategory(s, e.feeCategoryId))
         fun available(archived: Boolean, preserved: Boolean) { require(!archived || preserved) { "不能为新账单选择已归档项目" } }
         s.account(e.accountId)?.let { available(it.archived, old?.accountId == it.id) }
         s.account(e.toAccountId)?.let { available(it.archived, old?.toAccountId == it.id) }
         if (e.kind == "normal") {
+            if (e.type in listOf("income", "expense")) require(s.category(e.categoryId) != null) { "所选分类已被删除，请重新选择" }
             s.category(e.categoryId)?.let { available(it.archived, old?.categoryId == it.id) }
             s.subcategory(e.subcategoryId)?.let { available(it.archived, old?.subcategoryId == it.id) }
             s.tags.filter { it.id in e.tagIds }.forEach { available(it.archived, old?.tagIds?.contains(it.id) == true) }

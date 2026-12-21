@@ -13,6 +13,7 @@ import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import androidx.compose.ui.viewinterop.AndroidView
@@ -170,8 +171,11 @@ fun DateWheel(title: String, value: String, future: Boolean = false, onDismiss: 
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } })
 }
 @Composable
-fun EntryRow(s: LedgerState, entry: Entry, onClick: () -> Unit, selected: Boolean = false, selectable: Boolean = false) {
+fun EntryRow(s: LedgerState, entry: Entry, onClick: () -> Unit, selected: Boolean = false, selectable: Boolean = false,
+    recoveries: List<Entry> = emptyList()) {
     val c = s.category(entry.categoryId ?: entry.feeCategoryId)
+    // A refunded or reimbursed bill shows its struck-through original above what it cost in the end.
+    val net = entry.amountMinor + recoveries.sumOf { it.amountMinor }
     val title = when {
         entry.kind == "refund" -> "退款 · ${c?.name.orEmpty()}"
         entry.kind == "reimbursement" -> "报销回收 · ${c?.name.orEmpty()}"
@@ -195,11 +199,15 @@ fun EntryRow(s: LedgerState, entry: Entry, onClick: () -> Unit, selected: Boolea
                 s.tags.filter { it.id in entry.tagIds }.take(3).forEach { t ->
                     Text(t.name, color = colorOf(t.color), fontSize = 10.sp, modifier = Modifier.clip(RoundedCornerShape(5.dp)).background(colorOf(t.color).copy(alpha = .1f)).padding(horizontal = 5.dp, vertical = 1.dp))
                 }
-                if (entry.reimbursable) Text(if (Ledger.pending(s, entry) > 0) "待报销" else "已完成", color = Income, fontSize = 10.sp)
+                if (entry.reimbursable) Text(if (net > 0) "待报销" else "已完成", color = Income, fontSize = 10.sp)
             }
         }
         Spacer(Modifier.width(8.dp))
-        Text((if (entry.type == "transfer") "" else if (positive) "+" else if (entry.type == "adjustment") "−" else "−") + Money.format(kotlin.math.abs(entry.amountMinor)),
+        if (recoveries.isEmpty()) Text((if (entry.type == "transfer") "" else if (positive) "+" else if (entry.type == "adjustment") "−" else "−") + Money.format(kotlin.math.abs(entry.amountMinor)),
             color = amountColor, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        else Column(horizontalAlignment = Alignment.End) {
+            Text(Money.format(entry.amountMinor), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, textDecoration = TextDecoration.LineThrough)
+            Text((if (net == 0L) "" else "−") + Money.format(kotlin.math.abs(net)), color = amountColor, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        }
     }
 }

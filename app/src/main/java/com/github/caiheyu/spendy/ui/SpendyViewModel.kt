@@ -59,7 +59,8 @@ class SpendyViewModel @Inject constructor(val repository: LedgerRepository, val 
                 subcategoryId = e.subcategoryId, tagIds = e.tagIds, originalId = e.id, countInStats = e.countInStats)
             e != null -> EntryDraft.from(e).let { if (copy) it.copy(id = null, date = java.time.LocalDate.now().toString(), kind = "normal", originalId = null,
                 tagIds = it.tagIds.filter { id -> s.tags.any { t -> t.id == id && !t.archived } }) else it }
-            else -> savedDraft.value ?: EntryDraft(accountId = s.accounts.firstOrNull { !it.archived }?.id.orEmpty())
+            else -> savedDraft.value ?: EntryDraft(accountId = s.accounts.firstOrNull { !it.archived }?.id.orEmpty(),
+                categoryId = s.categories.firstOrNull { it.type == "expense" && !it.archived }?.id)
         }
         if (copy) message("已复制为今天的新账单，请核对金额和账户")
     }

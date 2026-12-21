@@ -45,10 +45,11 @@ data class SqlTotals(val expense: Long, val income: Long)
 @Dao
 interface LedgerDao {
     @Query("""SELECT
-        COALESCE(SUM(CASE WHEN type = 'expense' AND countInStats = 1 THEN amountMinor
-            WHEN type = 'transfer' THEN feeMinor ELSE 0 END), 0) AS expense,
-        COALESCE(SUM(CASE WHEN type = 'income' AND countInStats = 1 THEN amountMinor ELSE 0 END), 0) AS income
-        FROM events WHERE date BETWEEN :start AND :end""")
+        COALESCE(SUM(CASE WHEN e.type = 'expense' AND e.countInStats = 1 THEN e.amountMinor
+            WHEN e.type = 'transfer' THEN e.feeMinor ELSE 0 END), 0) AS expense,
+        COALESCE(SUM(CASE WHEN e.type = 'income' AND e.countInStats = 1 THEN e.amountMinor ELSE 0 END), 0) AS income
+        FROM events e LEFT JOIN events o ON o.id = e.originalId
+        WHERE COALESCE(o.date, e.date) BETWEEN :start AND :end""")
     suspend fun totals(start: String, end: String): SqlTotals
     @Query("SELECT * FROM accounts ORDER BY sortOrder, createdAt") suspend fun accounts(): List<Account>
     @Query("SELECT * FROM categories ORDER BY sortOrder, createdAt") suspend fun categories(): List<Category>

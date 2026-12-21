@@ -64,7 +64,8 @@ private fun SpendyContent(vm: SpendyViewModel) {
                 composable("detail/{id}") { b ->
                     val entry = state.entry(b.arguments?.getString("id"))
                     if (entry == null) LaunchedEffect(Unit) { nav.popBackStack() }
-                    else EntryDetails(vm, state, entry, onBack = { nav.popBackStack() }, onEdit = { edit(entry) }, onCopy = { edit(entry, true) }, onRecover = { edit(entry, kind = it) })
+                    else EntryDetails(vm, state, entry, onBack = { nav.popBackStack() }, onEdit = { edit(entry) }, onCopy = { edit(entry, true) }, onRecover = { edit(entry, kind = it) },
+                        onEditRecovery = { edit(it) })
                 }
                 composable("search") { SearchScreen(vm, state, onBack = { nav.popBackStack() }, onEntry = { nav.navigate("detail/${it.id}") }) }
                 composable("drill") { FilteredScreen(state, drill, onBack = { nav.popBackStack() }, onEntry = { nav.navigate("detail/${it.id}") }) }

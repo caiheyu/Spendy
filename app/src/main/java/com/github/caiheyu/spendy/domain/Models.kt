@@ -101,7 +101,7 @@ data class AppSettings(
 @Serializable
 data class EntryDraft(
     val id: String? = null, val type: String = "expense", val kind: String = "normal",
-    val expression: String = "", val accountId: String = "", val categoryId: String? = "c-food",
+    val expression: String = "", val accountId: String = "", val categoryId: String? = null,
     val subcategoryId: String? = null, val tagIds: List<String> = emptyList(),
     val date: String = LocalDate.now().toString(), val note: String = "",
     val countInStats: Boolean = true, val reimbursable: Boolean = false,

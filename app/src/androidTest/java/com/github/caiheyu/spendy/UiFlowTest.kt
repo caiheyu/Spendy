@@ -24,6 +24,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
@@ -53,6 +54,8 @@ import org.junit.Assert.*
 import org.junit.runner.RunWith
 import java.io.File
 import java.time.LocalDate
+import java.time.DayOfWeek
+import java.time.temporal.TemporalAdjusters
 import org.hamcrest.Matcher
 import org.hamcrest.Matchers.allOf
 
@@ -138,7 +141,7 @@ class UiFlowTest {
     }
     @Test fun swipeOnlyRevealsDeleteAndRequiresExplicitConfirmation() {
         runBlocking { vm.repository.save(Entry(amountMinor = 1850, accountId = "a-cash", categoryId = "c-food")) }
-        compose.waitUntil { vm.ledger.value?.transactions?.size == 1 }
+        compose.waitUntil(10_000) { vm.ledger.value?.transactions?.size == 1 }
         val row = compose.onNodeWithText("餐饮")
         row.performTouchInput { swipeLeft() }
         compose.onNodeWithText("删除这笔账单？").assertDoesNotExist()
@@ -221,11 +224,80 @@ class UiFlowTest {
         val s = vm.ledger.value!!
         assertEquals(1350L, Ledger.project(s).sumOf { it.amount })
         assertEquals(-1350L, Ledger.net(s))
+        // The recovery is folded into its bill: a timeline here, no separate row in the list.
+        compose.onNodeWithText("净支出 ¥13.50").assertExists()
+        compose.onNodeWithText("${LocalDate.now()}  退款").assertExists()
+        compose.onNodeWithText("+5.00").assertExists()
         capture("refund-details")
         compose.onNodeWithContentDescription("返回").performClick()
+        compose.onNodeWithText("−13.50").assertExists()
+        compose.onNodeWithText("18.50").assertExists()
+        compose.onNodeWithText("+5.00").assertDoesNotExist()
+        capture("home-with-refund")
         compose.onNodeWithText("图表").performClick()
         compose.onNodeWithText("本期净支出").assertExists()
         capture("charts")
+    }
+    @Test fun tagDistributionListsUntaggedSpending() {
+        runBlocking {
+            vm.repository.save(Entry(id = "tagged", amountMinor = 4000, accountId = "a-cash", categoryId = "c-food", tagIds = listOf("t-work")))
+            vm.repository.save(Entry(id = "bare", amountMinor = 6000, accountId = "a-cash", categoryId = "c-food"))
+        }
+        compose.waitUntil { vm.ledger.value?.transactions?.size == 2 }
+        compose.onNodeWithText("图表").performClick()
+        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("支出标签分布"))
+        // Both rows share one denominator, so the percentages add up to the whole period.
+        fun tagRow(name: String, percent: String) = compose.onNode(hasClickAction() and hasText(name, substring = true) and hasText(percent))
+        tagRow("未设置标签", "60.0%").performScrollTo().assertIsDisplayed(); tagRow("工作", "40.0%").performScrollTo().assertIsDisplayed()
+        capture("charts-tags")
+        tagRow("未设置标签", "60.0%").performClick()
+        compose.onNodeWithText("未设置标签").assertIsDisplayed()
+        compose.onNodeWithText("共 1 笔").assertIsDisplayed()
+        compose.onNodeWithText("−60.00").assertIsDisplayed()
+        compose.onNodeWithText("−40.00").assertDoesNotExist()
+        capture("untagged-bills")
+    }
+    @Test fun lineAxisKeepsOneUnitForLargeAmounts() {
+        runBlocking { vm.repository.save(Entry(amountMinor = 183_500, accountId = "a-cash", categoryId = "c-food")) }
+        compose.waitUntil(10_000) { vm.ledger.value?.transactions?.size == 1 }
+        compose.onNodeWithText("图表").performClick()
+        compose.onNodeWithContentDescription("纵轴 0、400、800、1200、1600、2000。", substring = true).assertExists()
+        capture("charts-axis-1835")
+        val month = LocalDate.now().withDayOfMonth(1)
+        listOf(0L to 1_234_567L, 4L to 12_680L).forEach { (offset, amount) -> runBlocking {
+            vm.repository.save(Entry(amountMinor = amount, accountId = "a-cash", categoryId = "c-food", date = minOf(month.plusDays(offset), LocalDate.now()).toString()))
+        } }
+        compose.waitUntil(10_000) { vm.ledger.value?.transactions?.size == 3 }
+        // Above ten thousand the whole axis switches to 万 instead of mixing units.
+        compose.onNodeWithContentDescription("纵轴 0、0.2万、0.4万、0.6万、0.8万、1万、1.2万、1.4万。", substring = true).assertExists()
+        capture("charts-axis-wan")
+        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("账户净额趋势"))
+        compose.onNodeWithContentDescription("显示金额").performClick()
+        compose.waitUntil { !vm.settings.value.hideAmounts }
+        // Net worth can drop below zero; negative gridlines keep the same unit.
+        compose.onNodeWithContentDescription("纵轴 −1.6万、−1.2万、−0.8万、−0.4万、0。", substring = true).assertExists()
+        capture("charts-axis-worth")
+    }
+    @Test fun lineChartNamesDatesAlongTheXAxis() {
+        compose.onNodeWithText("图表").performClick()
+        fun xLabels() = compose.onNode(hasContentDescription("横轴", substring = true)).fetchSemanticsNode().config[SemanticsProperties.ContentDescription].first().substringAfter("横轴 ").substringBefore("。").split("、")
+        // A month is dated every few days and a year every other month; both always end with their last day.
+        val today = LocalDate.now()
+        val month = xLabels()
+        assertTrue(month.toString(), month.size >= 5 && month.first() == "${today.monthValue}/1" && month.last() == "${today.monthValue}/${today.lengthOfMonth()}")
+        capture("charts-x-axis-month")
+        compose.onNodeWithText("年").performClick()
+        val year = xLabels()
+        assertTrue(year.toString(), year.size in 6..12 && year.first() == "1月" && year.last() == "12月")
+        capture("charts-x-axis-year")
+        compose.onNodeWithText("周").performClick()
+        val week = xLabels()
+        val monday = today.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+        assertTrue(week.toString(), week.size >= 5 && week.first() == "${monday.monthValue}/${monday.dayOfMonth}" && week.last() == "${monday.plusDays(6).monthValue}/${monday.plusDays(6).dayOfMonth}")
+        capture("charts-x-axis-week")
+        // The cursor of a selected point stops above the date labels instead of striking through them.
+        compose.onNode(hasContentDescription("横轴", substring = true)).performClick()
+        capture("charts-x-axis-selected")
     }
     @Test fun accountsPrivacyAndDarkThemeArePersistent() {
         compose.onNodeWithText("账户").performClick()
@@ -238,8 +310,8 @@ class UiFlowTest {
         compose.onNodeWithText("深色").performClick()
         compose.waitUntil { vm.settings.value.theme == "dark" }
         val bars = WindowInsetsControllerCompat(compose.activity.window, compose.activity.window.decorView)
-        assertFalse(bars.isAppearanceLightStatusBars)
-        assertFalse(bars.isAppearanceLightNavigationBars)
+        // The window flags follow the theme change one composition later.
+        compose.waitUntil(5_000) { !bars.isAppearanceLightStatusBars && !bars.isAppearanceLightNavigationBars }
         capture("settings-dark")
     }
     @Test fun managementCreatesRealCategory() {

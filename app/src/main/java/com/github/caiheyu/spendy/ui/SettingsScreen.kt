@@ -42,7 +42,7 @@ fun SettingsScreen(vm: SpendyViewModel, s: LedgerState, onManage: (String) -> Un
             }
             Spacer(Modifier.height(22.dp)); HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant); Spacer(Modifier.height(17.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceAround) {
-                listOf(s.transactions.size.toString() to "账单记录", s.accounts.size.toString() to "我的账户", s.tags.size.toString() to "场景标签").forEach { (n, label) -> Column(horizontalAlignment = Alignment.CenterHorizontally) { Text(n, fontSize = 22.sp, fontWeight = FontWeight.Bold); Hint(label) } }
+                listOf(s.transactions.count { it.originalId == null }.toString() to "账单记录", s.accounts.size.toString() to "我的账户", s.tags.size.toString() to "场景标签").forEach { (n, label) -> Column(horizontalAlignment = Alignment.CenterHorizontally) { Text(n, fontSize = 22.sp, fontWeight = FontWeight.Bold); Hint(label) } }
             }
         } }
         item { SpendCard {

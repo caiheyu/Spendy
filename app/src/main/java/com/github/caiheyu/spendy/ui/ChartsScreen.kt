@@ -14,8 +14,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.*
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -40,7 +45,13 @@ fun ChartsScreen(vm: SpendyViewModel, s: LedgerState, onBrowse: (EntryFilter) ->
     val anchor = LocalDate.parse(anchorText)
     val range = if (mode == "custom") DateRange(LocalDate.parse(customStart), LocalDate.parse(customEnd)) else Statistics.range(mode, anchor)
     val buckets = remember(s, range, mode) { Statistics.buckets(s, range, mode) }
-    val points = remember(s, range, type) { Ledger.project(s).filter { it.type == type && it.date in range.startText..range.endText } }
+    // Project the ledger once per change; every card and bucket below filters this list.
+    val projected = remember(s) { Ledger.project(s) }
+    val points = remember(projected, range, type) { projected.filter { it.type == type && it.date in range.startText..range.endText } }
+    val comparison = remember(s, range, mode, type) { Statistics.comparison(s, range, mode, type) }
+    val today = LocalDate.now()
+    // Net worth for all bucket ends in one pass instead of one full ledger fold per bucket.
+    val worth = remember(s, buckets, today) { Ledger.netSeries(s, buckets.map { minOf(it.end, today.toString()) } + minOf(range.endText, today.toString())) }
     val total = points.sumOf { it.amount }
     val elapsed = if (range.start > LocalDate.now()) 0 else if (mode == "year") minOf(range.end, LocalDate.now()).monthValue else (ChronoUnit.DAYS.between(range.start, minOf(range.end, LocalDate.now())) + 1).toInt()
     val grouped = points.groupBy { it.categoryId }.map { it.key to it.value.sumOf { p -> p.amount } }.filter { it.second != 0L }.sortedByDescending { abs(it.second) }
@@ -71,9 +82,10 @@ fun ChartsScreen(vm: SpendyViewModel, s: LedgerState, onBrowse: (EntryFilter) ->
                 Column { Hint(if (type == "expense") "本期净支出" else "本期收入总额"); Text("¥${Money.format(total)}", fontSize = 25.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 5.dp)) }
                 Column(horizontalAlignment = Alignment.End) { Hint(if (mode == "year") "月均" else "日均${if (type == "expense") "净支出" else "收入"}"); Text("¥${Money.format(if (elapsed > 0) total / elapsed else 0)}", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 5.dp)) }
             }
-            Spacer(Modifier.height(10.dp)); Hint(Statistics.comparison(s, range, mode, type))
-            LineGraph(buckets.map { it.label }, listOf(GraphLine(if (type == "expense") "实际支出" else "收入", buckets.map { if (type == "expense") it.expense else it.income }, chartColor)), selected = selected, onSelect = { selected = it })
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) { Legend(chartColor, if (type == "expense") "实际支出" else "收入"); if (type == "expense") Legend(Income, "退款 / 报销冲减净额") }
+            Spacer(Modifier.height(10.dp)); Hint(comparison)
+            // Refunds and reimbursements are folded into their bill's bucket, so the line never dips below zero.
+            LineGraph(buckets.map { it.label }, listOf(GraphLine(if (type == "expense") "净支出" else "收入", buckets.map { if (type == "expense") it.netExpense else it.income }, chartColor)), selected = selected, onSelect = { selected = it })
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) { Legend(chartColor, if (type == "expense") "净支出（已冲减退款 / 报销）" else "收入") }
             selected?.let { index -> buckets.getOrNull(index)?.let { b ->
                 Surface(color = MaterialTheme.colorScheme.primary.copy(alpha = .07f), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth().padding(top = 12.dp).clickable { onBrowse(base.copy(start = b.start, end = b.end, statType = null)) }) {
                     Column(Modifier.padding(12.dp)) { Text("${b.start}${if (b.end != b.start) " — ${b.end}" else ""}", fontSize = 12.sp, fontWeight = FontWeight.Bold)
@@ -94,22 +106,30 @@ fun ChartsScreen(vm: SpendyViewModel, s: LedgerState, onBrowse: (EntryFilter) ->
                 } }
                 Spacer(Modifier.height(12.dp)); Hint("近 6 个月 · ${cat.name}")
                 val months = (5 downTo 0).map { YearMonth.from(range.end).minusMonths(it.toLong()) }
-                val vals = months.map { m -> Ledger.project(s).filter { it.type == type && it.categoryId == cat.id && it.date in m.atDay(1).toString()..m.atEndOfMonth().toString() }.sumOf { it.amount } }
+                val vals = months.map { m -> projected.filter { it.type == type && it.categoryId == cat.id && it.date in m.atDay(1).toString()..m.atEndOfMonth().toString() }.sumOf { it.amount } }
                 BarGraph(months.map { "${it.monthValue}月" }, vals, colorOf(cat.color)) { i -> val m = months[i]; onBrowse(base.copy(categoryId = cat.id, start = m.atDay(1).toString(), end = m.atEndOfMonth().toString())) }
                 TextButton(onClick = { onBrowse(base.copy(categoryId = cat.id)) }, modifier = Modifier.fillMaxWidth()) { Text("查看${cat.name}全部账单  ›") }
             }
         } }
         item { SpendCard {
             SectionTitle("${if (type == "expense") "支出" else "收入"}标签分布", "点按看明细")
-            val tags = points.flatMap { p -> p.tagIds.map { it to p.amount } }.groupBy { it.first }.map { it.key to it.value.sumOf { p -> p.second } }.filter { it.second != 0L }.sortedByDescending { abs(it.second) }
+            // Bills without any tag form one grey entry, so the rows add up to the whole period.
+            val tags = Statistics.tagDistribution(points)
+            val tagged = tags.mapNotNull { (id, amount) -> id?.let { it to amount } }
+            val untagged = tags.firstOrNull { it.first == null }?.second ?: 0L
             val tagTotal = tags.sumOf { it.second }
+            val max = tags.maxOfOrNull { abs(it.second) } ?: 1
+            val untaggedColor = MaterialTheme.colorScheme.onSurfaceVariant
             if (tags.isEmpty()) ChartEmpty("该区间暂无标签数据")
             if (tagTotal > 0 && tags.all { it.second >= 0 }) Row(Modifier.fillMaxWidth().height(16.dp).clip(RoundedCornerShape(8.dp))) {
-                tags.take(5).forEach { (id, amount) -> if (amount > 0) Box(Modifier.weight(amount.toFloat()).fillMaxHeight().background(colorOf(s.tags.first { it.id == id }.color)).clickable { onBrowse(base.copy(tagIds = setOf(id))) }) }
-                val other = tags.drop(5).sumOf { it.second }; if (other > 0) Box(Modifier.weight(other.toFloat()).fillMaxHeight().background(Color(0xFF8A8D9F)))
+                tagged.take(5).forEach { (id, amount) -> if (amount > 0) Box(Modifier.weight(amount.toFloat()).fillMaxHeight().background(colorOf(s.tags.first { it.id == id }.color)).clickable { onBrowse(base.copy(tagIds = setOf(id))) }) }
+                val other = tagged.drop(5).sumOf { it.second }; if (other > 0) Box(Modifier.weight(other.toFloat()).fillMaxHeight().background(Color(0xFF8A8D9F)))
+                if (untagged > 0) Box(Modifier.weight(untagged.toFloat()).fillMaxHeight().background(untaggedColor.copy(alpha = .35f)).clickable { onBrowse(base.copy(withoutTags = true)) })
             }
-            tags.forEach { (id, amount) -> val tag = s.tags.first { it.id == id }; RankRow(tag.name, amount, tagTotal, tags.maxOfOrNull { abs(it.second) } ?: 1, colorOf(tag.color), false) { onBrowse(base.copy(tagIds = setOf(id))) } }
-            if (tags.isNotEmpty()) Hint("同一笔的多个标签会重复计入，比例按标签累计金额之和计算。")
+            tags.forEach { (id, amount) -> if (id == null) RankRow("未设置标签", amount, tagTotal, max, untaggedColor, false) { onBrowse(base.copy(withoutTags = true)) }
+                else { val tag = s.tags.first { it.id == id }; RankRow(tag.name, amount, tagTotal, max, colorOf(tag.color), false) { onBrowse(base.copy(tagIds = setOf(id))) } } }
+            if (tags.isNotEmpty()) Hint(if (untagged == 0L) "同一笔的多个标签会重复计入，比例按标签累计金额之和计算。"
+                else "「未设置标签」是本期没有加标签的账单。同一笔的多个标签会重复计入，比例按各行金额之和计算。")
         } }
         item { SpendCard {
             SectionTitle("${if (type == "expense") "支出" else "收入"}账户分布")
@@ -121,9 +141,9 @@ fun ChartsScreen(vm: SpendyViewModel, s: LedgerState, onBrowse: (EntryFilter) ->
             Row(verticalAlignment = Alignment.CenterVertically) { Text("账户净额趋势", fontWeight = FontWeight.Bold, fontSize = 15.sp, modifier = Modifier.weight(1f)); IconButton(onClick = { vm.changeSettings { it.copy(hideAmounts = !it.hideAmounts) } }, modifier = Modifier.size(30.dp)) { SIcon(if (settings.hideAmounts) "eyeOff" else "eye", if (settings.hideAmounts) "显示金额" else "隐藏金额", Modifier.size(18.dp)) } }
             if (settings.hideAmounts) Column(Modifier.fillMaxWidth().padding(vertical = 44.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) { SIcon("eyeOff", tint = MaterialTheme.colorScheme.onSurfaceVariant); Hint("金额已隐藏，点小眼睛查看") }
             else {
-                val worth = buckets.map { b -> if (LocalDate.parse(b.start) > LocalDate.now()) null else Ledger.net(s, minOf(b.end, LocalDate.now().toString())) }
-                Hint("期末 ¥${Money.format(Ledger.net(s, minOf(range.endText, LocalDate.now().toString())))}")
-                LineGraph(buckets.map { it.label }, listOf(GraphLine("账户净额", worth, MaterialTheme.colorScheme.primary)), area = true)
+                val series = buckets.map { b -> if (LocalDate.parse(b.start) > today) null else worth.getValue(minOf(b.end, today.toString())) }
+                Hint("期末 ¥${Money.format(worth.getValue(minOf(range.endText, today.toString())))}")
+                LineGraph(buckets.map { it.label }, listOf(GraphLine("账户净额", series, MaterialTheme.colorScheme.primary)), area = true)
             }
             Hint("全部已记录账户（含归档），以真实资金流和期初生效日计算。")
         } }
@@ -139,7 +159,7 @@ fun ChartsScreen(vm: SpendyViewModel, s: LedgerState, onBrowse: (EntryFilter) ->
                 BarGraph(months.map { "${it.monthValue}" }, months.map { m -> points.filter { it.date.startsWith(m.toString()) }.sumOf { it.amount } }, chartColor) { index -> anchorText = months[index].atDay(1).toString(); mode = "month" }
             } else if (mode == "custom") {
                 SectionTitle("连续热力图", "少 → 多")
-                val daily = Ledger.project(s).filter { it.type == "expense" && it.date in range.startText..range.endText }.groupBy { it.date }.mapValues { it.value.sumOf { p -> p.amount } }
+                val daily = projected.filter { it.type == "expense" && it.date in range.startText..range.endText }.groupBy { it.date }.mapValues { it.value.sumOf { p -> p.amount } }
                 val dailyMax = daily.values.maxOfOrNull { abs(it) } ?: 1
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     val count = (ChronoUnit.DAYS.between(range.start, range.end) + 1).coerceAtMost(46_400).toInt()
@@ -148,7 +168,7 @@ fun ChartsScreen(vm: SpendyViewModel, s: LedgerState, onBrowse: (EntryFilter) ->
                         HeatCell(day, daily[day.toString()] ?: 0, dailyMax, false) { onBrowse(EntryFilter(start = day.toString(), end = day.toString())) }
                     } } }
                 }
-            } else CalendarChart(s, range, points, onBrowse)
+            } else CalendarChart(projected, range, onBrowse)
         } }
     }
     if (rangeSheet) RangeSheet(customStart, customEnd, { rangeSheet = false }) { a, b -> customStart = a; customEnd = b; mode = "custom"; drill = null; rangeSheet = false }
@@ -158,22 +178,35 @@ data class GraphLine(val name: String, val values: List<Long?>, val color: Color
 
 @Composable
 fun LineGraph(labels: List<String>, series: List<GraphLine>, selected: Int? = null, area: Boolean = false, onSelect: ((Int) -> Unit)? = null) {
-    val values = series.flatMap { it.values }.filterNotNull()
-    val minimum = minOf(0L, values.minOrNull() ?: 0).toDouble()
-    val maximum = maxOf(100L, values.maxOrNull() ?: 0).toDouble()
-    val span = (maximum - minimum).coerceAtLeast(1.0)
+    // Round gridlines share one unit and the axis is as wide as its longest label, so no label ever wraps.
+    val ticks = remember(series) { Statistics.axisTicks(series.flatMap { it.values }.filterNotNull()) }
+    val labelled = remember(ticks) { Statistics.axisLabelIndices(ticks) }
+    val tickText = remember(ticks, labelled) { Statistics.axisLabels(ticks, labelled) }
+    val labelColor = MaterialTheme.colorScheme.onSurfaceVariant
+    val measurer = rememberTextMeasurer()
+    val tickLayouts = remember(labelled, tickText, labelColor, measurer) { labelled.zip(tickText).associate { (i, text) -> i to measurer.measure(AnnotatedString(text), TextStyle(fontSize = 12.sp, color = labelColor)) } }
+    val density = LocalDensity.current
+    val left = with(density) { ((tickLayouts.values.maxOfOrNull { it.size.width } ?: 0) + 10.dp.toPx()).toDp() }
     val grid = MaterialTheme.colorScheme.outlineVariant
-    val description = series.joinToString { line -> line.name + "：" + line.values.mapIndexed { i, v -> "${labels.getOrNull(i)} ${v?.let(Money::format) ?: "尚未开始"}" }.joinToString("，") }
-    Row(Modifier.fillMaxWidth().padding(top = 16.dp)) {
-        Column(Modifier.width(39.dp).height(152.dp), verticalArrangement = Arrangement.SpaceBetween) {
-            Hint(axisLabel(maximum.toLong())); Hint(axisLabel(((maximum + minimum) / 2).toLong())); Hint(axisLabel(minimum.toLong()))
-        }
-        Canvas(Modifier.weight(1f).height(152.dp).semantics { contentDescription = description }
-            .pointerInput(labels, onSelect) { if (onSelect != null) detectTapGestures { p -> onSelect(((p.x / size.width) * (labels.size - 1)).roundToInt().coerceIn(0, (labels.size - 1).coerceAtLeast(0))) } }) {
-            val top = 7.dp.toPx(); val height = size.height - 16.dp.toPx()
-            fun y(v: Long) = top + height * (1.0 - (v - minimum) / span).toFloat()
-            fun x(i: Int) = if (labels.size <= 1) size.width / 2 else i * size.width / (labels.size - 1)
-            repeat(3) { i -> val yy = top + height * i / 2; drawLine(grid, Offset(0f, yy), Offset(size.width, yy), 1.dp.toPx(), pathEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 6f))) }
+    // X labels are drawn in a strip under the plot, so the canvas grows to hold them.
+    val xLayouts = remember(labels, labelColor, measurer) { labels.map { measurer.measure(AnnotatedString(it), TextStyle(fontSize = 9.sp, color = labelColor)) } }
+    val xStrip = with(density) { (6.dp.toPx() + (xLayouts.maxOfOrNull { it.size.height } ?: 0)).toDp() }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        // Labels follow the calendar as densely as the width allows, and always name both ends of the range.
+        val xShown = remember(xLayouts, left, maxWidth, density) { with(density) { Statistics.xLabelIndices((maxWidth - left).toPx() / (labels.size - 1).coerceAtLeast(1), xLayouts.map { it.size.width.toFloat() }, 10.dp.toPx()) } }
+        val description = "纵轴 ${tickText.joinToString("、")}。横轴 ${xShown.joinToString("、") { labels[it] }}。" + series.joinToString { line -> line.name + "：" + line.values.mapIndexed { i, v -> "${labels.getOrNull(i)} ${v?.let(Money::format) ?: "尚未开始"}" }.joinToString("，") }
+        Canvas(Modifier.padding(top = 16.dp, bottom = 14.dp).fillMaxWidth().height(152.dp + xStrip).semantics { contentDescription = description }
+            .pointerInput(labels, left, onSelect) { if (onSelect != null) detectTapGestures { p -> onSelect((((p.x - left.toPx()) / (size.width - left.toPx())) * (labels.size - 1)).roundToInt().coerceIn(0, (labels.size - 1).coerceAtLeast(0))) } }) {
+            val start = left.toPx(); val top = 10.dp.toPx(); val height = size.height - 20.dp.toPx() - xStrip.toPx()
+            val lowest = ticks.first(); val span = (ticks.last() - lowest).toDouble()
+            fun y(v: Long) = top + height * (1.0 - (v - lowest) / span).toFloat()
+            fun x(i: Int) = if (labels.size <= 1) (start + size.width) / 2 else start + i * (size.width - start) / (labels.size - 1)
+            ticks.forEachIndexed { i, tick ->
+                val text = tickLayouts[i]
+                // Lines without a label lie between labelled ones, so they are drawn fainter.
+                drawLine(if (text == null) grid.copy(alpha = .5f) else grid, Offset(start, y(tick)), Offset(size.width, y(tick)), 1.dp.toPx(), pathEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 6f)))
+                text?.let { drawText(it, topLeft = Offset(start - 10.dp.toPx() - it.size.width, y(tick) - it.size.height / 2)) }
+            }
             series.forEach { line ->
                 val path = Path(); var begun = false; var firstIndex = -1; var lastIndex = -1
                 line.values.forEachIndexed { i, value -> if (value != null) { if (!begun) { path.moveTo(x(i), y(value)); begun = true; firstIndex = i } else path.lineTo(x(i), y(value)); lastIndex = i } }
@@ -181,15 +214,13 @@ fun LineGraph(labels: List<String>, series: List<GraphLine>, selected: Int? = nu
                 drawPath(path, line.color, style = androidx.compose.ui.graphics.drawscope.Stroke(2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
                 line.values.forEachIndexed { i, value -> if (value != null && (labels.size <= 7 || selected == i || i == lastIndex)) { drawCircle(line.color, if (selected == i) 4.dp.toPx() else 2.5.dp.toPx(), Offset(x(i), y(value))); drawCircle(Color.White, 1.4.dp.toPx(), Offset(x(i), y(value))) } }
             }
-            selected?.let { i -> drawLine(grid, Offset(x(i), 0f), Offset(x(i), size.height), 1.dp.toPx()) }
+            selected?.let { i -> drawLine(grid, Offset(x(i), 0f), Offset(x(i), top + height), 1.dp.toPx()) }
+            // The end labels tuck in to the plot edges instead of hanging over them.
+            xShown.forEach { i -> val text = xLayouts[i]; drawText(text, topLeft = Offset((x(i) - text.size.width / 2).coerceIn(start, maxOf(start, size.width - text.size.width)), size.height - xStrip.toPx() + 6.dp.toPx())) }
         }
-    }
-    Row(Modifier.fillMaxWidth().padding(start = 39.dp, top = 6.dp, bottom = 14.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-        listOf(0, (labels.size - 1) / 2, labels.size - 1).distinct().filter { it >= 0 }.forEach { index -> Text(labels.getOrNull(index).orEmpty(), fontSize = 9.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
     }
 }
 
-private fun axisLabel(value: Long) = when { abs(value) >= 1_000_000 -> "${value / 1_000_000.0}万"; abs(value) >= 100_000 -> "${value / 100_000.0}k"; else -> "${value / 100}" }
 @Composable private fun Legend(color: Color, text: String) { Row(verticalAlignment = Alignment.CenterVertically) { Box(Modifier.size(6.dp).clip(CircleShape).background(color)); Text("  $text", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) } }
 @Composable private fun ChartEmpty(text: String) { Box(Modifier.fillMaxWidth().height(100.dp), contentAlignment = Alignment.Center) { Hint(text) } }
 
@@ -217,10 +248,10 @@ fun BarGraph(labels: List<String>, values: List<Long>, color: Color, onClick: ((
 }
 
 @Composable
-private fun CalendarChart(s: LedgerState, range: DateRange, points: List<StatPoint>, onBrowse: (EntryFilter) -> Unit) {
+private fun CalendarChart(projected: List<StatPoint>, range: DateRange, onBrowse: (EntryFilter) -> Unit) {
     val month = YearMonth.from(range.end)
     val days = (1..month.lengthOfMonth()).map { month.atDay(it) }
-    val amounts = Ledger.project(s).filter { it.type == "expense" && it.date in month.atDay(1).toString()..month.atEndOfMonth().toString() }.groupBy { it.date }.mapValues { it.value.sumOf { p -> p.amount } }
+    val amounts = projected.filter { it.type == "expense" && it.date in month.atDay(1).toString()..month.atEndOfMonth().toString() }.groupBy { it.date }.mapValues { it.value.sumOf { p -> p.amount } }
     val max = amounts.values.maxOfOrNull { abs(it) } ?: 1
     SectionTitle("${month.monthValue}月日历", "少 → 多")
     Row(Modifier.fillMaxWidth()) { listOf("一", "二", "三", "四", "五", "六", "日").forEach { Text(it, fontSize = 11.sp, textAlign = TextAlign.Center, modifier = Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant) } }

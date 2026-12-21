@@ -53,6 +53,14 @@ class RepositoryTest {
         val state = repo.state.first(); assertEquals(0L, Ledger.pending(state, state.entry("test-expense")!!)); assertEquals(0L, Ledger.net(state))
         repo.delete(setOf("test-expense")); assertTrue(repo.state.first().transactions.isEmpty()); repo.undo(); assertEquals(3, repo.state.first().transactions.size)
     }
+    @Test fun sqlTotalsOffsetRefundsOnTheOriginalDate() = runBlocking {
+        repo.save(expense().copy(date = "2024-01-01"))
+        repo.save(Entry(id = "refund", amountMinor = -3000, accountId = "a-cash", kind = "refund", originalId = "test-expense", date = "2024-02-01"))
+        val state = repo.state.first()
+        assertEquals(Totals(7_000, 0), repo.totals("2024-01-01", "2024-01-31"))
+        assertEquals(Totals(0, 0), repo.totals("2024-02-01", "2024-02-29"))
+        assertEquals(Ledger.totals(state, "2024-01-01", "2024-01-31"), repo.totals("2024-01-01", "2024-01-31"))
+    }
     @Test fun invalidBatchRollsBackEveryRow() = runBlocking {
         repo.save(expense("a")); repo.save(Entry(id = "b", type = "income", amountMinor = 1000, accountId = "a-cash", categoryId = "c-salary"))
         val before = repo.state.first()

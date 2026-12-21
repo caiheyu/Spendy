@@ -24,7 +24,11 @@ fun AccountsScreen(vm: SpendyViewModel, s: LedgerState, onBrowse: (EntryFilter) 
     val hidden = settings.hideAmounts
     var reconciling by remember { mutableStateOf<Account?>(null) }
     val month = YearMonth.now()
-    val totals = Ledger.totals(s, month.atDay(1).toString(), LocalDate.now().toString())
+    val start = month.atDay(1).toString(); val end = LocalDate.now().toString()
+    val totals = Ledger.totals(s, start, end)
+    // Every account row filters one shared projection instead of projecting the ledger again.
+    val projected = remember(s) { Ledger.project(s) }
+    val balances = remember(s) { s.accounts.associate { it.id to Ledger.balance(s, it.id) } }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 18.dp, end = 18.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         item { PageHeader("账户", action = { IconButton(onClick = onManage) { SIcon("grid", "账户管理") } }) }
         item { Box(Modifier.fillMaxWidth().clip(CardShape).background(AccountCard)) {
@@ -49,14 +53,13 @@ fun AccountsScreen(vm: SpendyViewModel, s: LedgerState, onBrowse: (EntryFilter) 
         } }
         item { SectionTitle("我的账户", "${s.accounts.size} 个账户") }
         items(s.accounts.sortedWith(compareBy<Account> { it.archived }.thenBy { it.sortOrder }), key = { it.id }) { a ->
-            val related = s.transactions.filter { it.accountId == a.id || it.toAccountId == a.id }
-            val stats = Ledger.project(s).filter { it.accountId == a.id && it.date in month.atDay(1).toString()..LocalDate.now().toString() }
+            val stats = projected.filter { it.accountId == a.id && it.date in start..end }
             val part = Totals(stats.filter { it.type == "expense" }.sumOf { it.amount }, stats.filter { it.type == "income" }.sumOf { it.amount })
             SpendCard(Modifier.fillMaxWidth().clickable { onBrowse(EntryFilter(accountId = a.id)) }) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconCircle(a.icon, colorOf(a.color), libraryIcon = true); Spacer(Modifier.width(13.dp))
                     Column(Modifier.weight(1f)) { Text(a.name + if (a.archived) " · 已归档" else "", fontSize = 15.sp, fontWeight = FontWeight.Bold); Hint("期初生效 ${a.openedOn}") }
-                    Text(if (hidden) "****" else "¥${Money.format(Ledger.balance(s, a.id))}", fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                    Text(if (hidden) "****" else "¥${Money.format(balances.getValue(a.id))}", fontSize = 19.sp, fontWeight = FontWeight.Bold)
                 }
                 Spacer(Modifier.height(15.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
